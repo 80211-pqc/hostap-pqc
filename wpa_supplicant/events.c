@@ -3255,6 +3255,11 @@ static int wpa_supplicant_use_own_rsne_params(struct wpa_supplicant *wpa_s,
 	}
 
 	if (!found || wpa_parse_wpa_ie(p, len, &ie) < 0) {
+		if (wpa_key_mgmt_pqc(wpa_s->key_mgmt)) {
+			wpa_supplicant_deauthenticate(
+				wpa_s, WLAN_REASON_INVALID_IE);
+			return -1;
+		}
 		wpa_sm_set_param(wpa_s->wpa, WPA_PARAM_OCV, 0);
 		return 0;
 	}
@@ -3280,6 +3285,21 @@ static int wpa_supplicant_use_own_rsne_params(struct wpa_supplicant *wpa_s,
 	if (ie.key_mgmt && !sel) {
 		wpa_supplicant_deauthenticate(
 			wpa_s, WLAN_REASON_AKMP_NOT_VALID);
+		return -1;
+	}
+
+	/* The driver is not allowed to move to or from a PQC AKM, or to leave
+	 * out the parameters that are mandatory with it. */
+	if ((wpa_key_mgmt_pqc(wpa_s->key_mgmt) ||
+	     wpa_key_mgmt_pqc(ie.key_mgmt)) &&
+	    (wpa_s->key_mgmt != ie.key_mgmt ||
+	     wpa_s->pairwise_cipher != ie.pairwise_cipher ||
+	     !(ie.capabilities & WPA_CAPABILITY_MFPC) ||
+	     !(ie.capabilities & WPA_CAPABILITY_OCVC))) {
+		wpa_dbg(wpa_s, MSG_INFO,
+			"PQC: Unexpected parameters in (Re)Association Request frame");
+		wpa_supplicant_deauthenticate(
+			wpa_s, WLAN_REASON_INVALID_RSN_IE_CAPAB);
 		return -1;
 	}
 
@@ -3390,6 +3410,8 @@ static int wpa_supplicant_use_own_rsne_params(struct wpa_supplicant *wpa_s,
 
 	/* Update PMF from local configuration now that MFP validation was done
 	 * above */
+	if (wpa_key_mgmt_pqc(wpa_s->key_mgmt))
+		pmf = MGMT_FRAME_PROTECTION_REQUIRED;
 	wpa_sm_set_param(wpa_s->wpa, WPA_PARAM_MFP, pmf);
 
 	/* Update GTK from AP's RSNE */

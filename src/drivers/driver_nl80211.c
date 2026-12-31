@@ -3506,6 +3506,10 @@ static int wpa_key_mgmt_to_suites(unsigned int key_mgmt_suites, u32 suites[],
 	__AKM(DPP, DPP);
 	__AKM(FT_IEEE8021X_SHA384, FT_802_1X_SHA384);
 	__AKM(IEEE8021X_SHA384, 802_1X_SHA384);
+#ifdef CONFIG_PQC
+	__AKM(SAE_PQC_512, SAE_PQC_512);
+	__AKM(SAE_PQC_768, SAE_PQC_768);
+#endif /* CONFIG_PQC */
 #undef __AKM
 
 	return num_suites;
@@ -7035,6 +7039,7 @@ static int nl80211_connect_common(struct wpa_driver_nl80211_data *drv,
 	    params->key_mgmt_suite == WPA_KEY_MGMT_SAE_EXT_KEY ||
 	    params->key_mgmt_suite == WPA_KEY_MGMT_FT_SAE ||
 	    params->key_mgmt_suite == WPA_KEY_MGMT_FT_SAE_EXT_KEY ||
+	    wpa_key_mgmt_pqc(params->key_mgmt_suite) ||
 	    params->key_mgmt_suite == WPA_KEY_MGMT_IEEE8021X_SUITE_B ||
 	    params->key_mgmt_suite == WPA_KEY_MGMT_IEEE8021X_SUITE_B_192 ||
 	    params->key_mgmt_suite == WPA_KEY_MGMT_FT_IEEE8021X_SHA384 ||
@@ -7098,6 +7103,14 @@ static int nl80211_connect_common(struct wpa_driver_nl80211_data *drv,
 		case WPA_KEY_MGMT_FT_SAE_EXT_KEY:
 			mgmt[0] = RSN_AUTH_KEY_MGMT_FT_SAE_EXT_KEY;
 			break;
+#ifdef CONFIG_PQC
+		case WPA_KEY_MGMT_SAE_PQC_512:
+			mgmt[0] = RSN_AUTH_KEY_MGMT_SAE_PQC_512;
+			break;
+		case WPA_KEY_MGMT_SAE_PQC_768:
+			mgmt[0] = RSN_AUTH_KEY_MGMT_SAE_PQC_768;
+			break;
+#endif /* CONFIG_PQC */
 		case WPA_KEY_MGMT_IEEE8021X_SUITE_B:
 			mgmt[0] = RSN_AUTH_KEY_MGMT_802_1X_SUITE_B;
 			break;

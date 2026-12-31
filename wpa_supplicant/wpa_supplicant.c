@@ -37,6 +37,7 @@
 #include "rsn_supp/preauth.h"
 #include "rsn_supp/pmksa_cache.h"
 #include "common/wpa_ctrl.h"
+#include "common/wpa_pqc.h"
 #include "common/ieee802_11_common.h"
 #include "common/ieee802_11_defs.h"
 #include "common/hw_features_common.h"
@@ -1814,6 +1815,55 @@ static void wpas_update_allowed_key_mgmt(struct wpa_supplicant *wpa_s,
 }
 
 
+#ifdef CONFIG_PQC
+/*
+ * Drop the PQC AKMs that cannot be used with all the parameters of their
+ * profile so that they do not get selected.
+ */
+static int wpas_filter_pqc_akms(struct wpa_supplicant *wpa_s,
+				struct wpa_ssid *ssid,
+				const struct wpa_ie_data *ie, int sel)
+{
+	static const int akms[] = {
+		WPA_KEY_MGMT_SAE_PQC_768, WPA_KEY_MGMT_SAE_PQC_512
+	};
+	const u16 capab = WPA_CAPABILITY_MFPC | WPA_CAPABILITY_OCVC;
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(akms); i++) {
+		const struct wpa_pqc_profile *p;
+		const char *reason = NULL;
+
+		if (!(sel & akms[i]))
+			continue;
+		p = wpa_pqc_get_profile(akms[i]);
+		if (!p)
+			reason = "not supported";
+		else if (!(wpa_s->drv_flags & WPA_DRIVER_FLAGS_SAE))
+			reason = "driver does not support SAE in user space";
+		else if (!(wpa_s->drv_flags & WPA_DRIVER_FLAGS_SME) &&
+			 !(wpa_s->drv_flags2 & WPA_DRIVER_FLAGS2_OCV))
+			reason = "driver does not support OCV";
+		else if (!(ie->pairwise_cipher & ssid->pairwise_cipher &
+			   p->pairwise_cipher))
+			reason = "pairwise cipher of the profile not enabled";
+		else if ((ie->capabilities & capab) != capab)
+			reason = "AP does not advertise MFP and OCV";
+		else if (wpas_get_ssid_sae_pwe(wpa_s, ssid) ==
+			 SAE_PWE_FORCE_HUNT_AND_PECK)
+			reason = "SAE H2E disabled";
+		if (!reason)
+			continue;
+		wpa_msg(wpa_s, MSG_INFO, "RSN: Cannot use %s: %s",
+			wpa_key_mgmt_txt(akms[i], WPA_PROTO_RSN), reason);
+		sel &= ~akms[i];
+	}
+
+	return sel;
+}
+#endif /* CONFIG_PQC */
+
+
 /**
  * wpa_supplicant_set_suites - Set authentication and encryption parameters
  * @wpa_s: Pointer to wpa_supplicant data
@@ -2024,6 +2074,10 @@ int wpa_supplicant_set_suites(struct wpa_supplicant *wpa_s,
 		sel &= ~(WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_SAE_EXT_KEY |
 			 WPA_KEY_MGMT_FT_SAE | WPA_KEY_MGMT_FT_SAE_EXT_KEY);
 #endif /* CONFIG_SAE */
+#ifdef CONFIG_PQC
+	if (wpa_key_mgmt_pqc(sel))
+		sel = wpas_filter_pqc_akms(wpa_s, ssid, &ie, sel);
+#endif /* CONFIG_PQC */
 #ifdef CONFIG_IEEE80211R
 	if (!(wpa_s->drv_flags & (WPA_DRIVER_FLAGS_SME |
 				  WPA_DRIVER_FLAGS_UPDATE_FT_IES)))
@@ -2033,6 +2087,14 @@ int wpa_supplicant_set_suites(struct wpa_supplicant *wpa_s,
 		"WPA: AP key_mgmt 0x%x network profile key_mgmt 0x%x; available key_mgmt 0x%x",
 		ie.key_mgmt, ssid->key_mgmt, sel);
 	if (0) {
+#ifdef CONFIG_PQC
+	} else if (sel & WPA_KEY_MGMT_SAE_PQC_768) {
+		wpa_s->key_mgmt = WPA_KEY_MGMT_SAE_PQC_768;
+		wpa_dbg(wpa_s, MSG_DEBUG, "RSN: using KEY_MGMT SAE-PQC-768");
+	} else if (sel & WPA_KEY_MGMT_SAE_PQC_512) {
+		wpa_s->key_mgmt = WPA_KEY_MGMT_SAE_PQC_512;
+		wpa_dbg(wpa_s, MSG_DEBUG, "RSN: using KEY_MGMT SAE-PQC-512");
+#endif /* CONFIG_PQC */
 #ifdef CONFIG_IEEE80211R
 #ifdef CONFIG_SHA384
 	} else if ((sel & WPA_KEY_MGMT_FT_IEEE8021X_SHA384) &&
@@ -2119,14 +2181,6 @@ int wpa_supplicant_set_suites(struct wpa_supplicant *wpa_s,
 	} else if (sel & WPA_KEY_MGMT_SAE) {
 		wpa_s->key_mgmt = WPA_KEY_MGMT_SAE;
 		wpa_dbg(wpa_s, MSG_DEBUG, "RSN: using KEY_MGMT SAE");
-#ifdef CONFIG_PQC
-	} else if (sel & WPA_KEY_MGMT_SAE_PQC_768) {
-		wpa_s->key_mgmt = WPA_KEY_MGMT_SAE_PQC_768;
-		wpa_dbg(wpa_s, MSG_DEBUG, "RSN: using KEY_MGMT SAE-PQC-768");
-	} else if (sel & WPA_KEY_MGMT_SAE_PQC_512) {
-		wpa_s->key_mgmt = WPA_KEY_MGMT_SAE_PQC_512;
-		wpa_dbg(wpa_s, MSG_DEBUG, "RSN: using KEY_MGMT SAE-PQC-512");
-#endif /* CONFIG_PQC */
 #endif /* CONFIG_SAE */
 #ifdef CONFIG_IEEE80211R
 	} else if (sel & WPA_KEY_MGMT_FT_PSK) {
@@ -2161,6 +2215,24 @@ int wpa_supplicant_set_suites(struct wpa_supplicant *wpa_s,
 		return -1;
 	}
 
+#ifdef CONFIG_PQC
+	if (wpa_key_mgmt_pqc(wpa_s->key_mgmt)) {
+		wpa_s->pairwise_cipher =
+			wpa_pqc_get_profile(wpa_s->key_mgmt)->pairwise_cipher;
+		wpa_dbg(wpa_s, MSG_DEBUG, "PQC: using PTK %s",
+			wpa_cipher_txt(wpa_s->pairwise_cipher));
+	}
+	if (pmksa_cache_get_current(wpa_s->wpa)) {
+		int akmp = pmksa_cache_get_current(wpa_s->wpa)->akmp;
+
+		/* A PMKSA is not shared between PQC and other AKMs */
+		if (akmp != wpa_s->key_mgmt &&
+		    (wpa_key_mgmt_pqc(akmp) ||
+		     wpa_key_mgmt_pqc(wpa_s->key_mgmt)))
+			pmksa_cache_clear_current(wpa_s->wpa);
+	}
+#endif /* CONFIG_PQC */
+
 	wpa_sm_set_param(wpa_s->wpa, WPA_PARAM_KEY_MGMT, wpa_s->key_mgmt);
 	wpa_sm_set_param(wpa_s->wpa, WPA_PARAM_PAIRWISE,
 			 wpa_s->pairwise_cipher);
@@ -2180,9 +2252,18 @@ int wpa_supplicant_set_suites(struct wpa_supplicant *wpa_s,
 	    (wpa_s->drv_flags2 & WPA_DRIVER_FLAGS2_OCV))
 		wpa_sm_set_param(wpa_s->wpa, WPA_PARAM_OCV, ssid->ocv);
 #endif /* CONFIG_OCV */
+#ifdef CONFIG_PQC
+	if (wpa_key_mgmt_pqc(wpa_s->key_mgmt)) {
+		/* MFP and OCV are mandatory with the PQC AKMs */
+		wpa_sm_set_param(wpa_s->wpa, WPA_PARAM_MFP,
+				 MGMT_FRAME_PROTECTION_REQUIRED);
+		wpa_sm_set_param(wpa_s->wpa, WPA_PARAM_OCV, 1);
+	}
+#endif /* CONFIG_PQC */
 #ifdef CONFIG_SAE
 	sae_pwe = wpas_get_ssid_sae_pwe(wpa_s, ssid);
 	if ((ssid->sae_password_id ||
+	     wpa_key_mgmt_pqc(wpa_s->key_mgmt) ||
 	     wpa_key_mgmt_sae_ext_key(wpa_s->key_mgmt)) &&
 	    sae_pwe != SAE_PWE_FORCE_HUNT_AND_PECK)
 		sae_pwe = SAE_PWE_HASH_TO_ELEMENT;
@@ -2674,6 +2755,7 @@ void wpa_s_setup_sae_pt(struct wpa_supplicant *wpa_s, struct wpa_ssid *ssid,
 	struct wpa_config *conf = wpa_s->conf;
 	int *groups = conf->sae_groups;
 	int default_groups[] = { 19, 20, 21, 0 };
+	int *pqc_groups = NULL;
 	const char *password;
 	enum sae_pwe sae_pwe;
 
@@ -2701,9 +2783,26 @@ void wpa_s_setup_sae_pt(struct wpa_supplicant *wpa_s, struct wpa_ssid *ssid,
 
 	if (ssid->pt)
 		return; /* PT already derived */
+#ifdef CONFIG_PQC
+	if (wpa_key_mgmt_pqc(ssid->key_mgmt)) {
+		int i;
+
+		/* The PQC AKMs use a fixed group */
+		for (i = 0; groups[i] > 0; i++)
+			int_array_add_unique(&pqc_groups, groups[i]);
+		if (ssid->key_mgmt & WPA_KEY_MGMT_SAE_PQC_512)
+			int_array_add_unique(&pqc_groups, 19);
+		if (ssid->key_mgmt & WPA_KEY_MGMT_SAE_PQC_768)
+			int_array_add_unique(&pqc_groups, 20);
+		if (!pqc_groups)
+			return;
+		groups = pqc_groups;
+	}
+#endif /* CONFIG_PQC */
 	ssid->pt = sae_derive_pt(groups, ssid->ssid, ssid->ssid_len,
 				 (const u8 *) password, os_strlen(password),
 				 ssid->sae_password_id);
+	os_free(pqc_groups);
 #endif /* CONFIG_SAE */
 }
 
@@ -9216,6 +9315,14 @@ int wpas_network_disabled(struct wpa_supplicant *wpa_s, struct wpa_ssid *ssid)
 
 int wpas_get_ssid_pmf(struct wpa_supplicant *wpa_s, struct wpa_ssid *ssid)
 {
+#ifdef CONFIG_PQC
+	/* The PQC AKMs cannot be used without MFP */
+	if (ssid && wpa_key_mgmt_pqc(ssid->key_mgmt) &&
+	    !(ssid->key_mgmt & ~(WPA_KEY_MGMT_SAE_PQC_512 |
+				 WPA_KEY_MGMT_SAE_PQC_768)))
+		return MGMT_FRAME_PROTECTION_REQUIRED;
+#endif /* CONFIG_PQC */
+
 	if (ssid == NULL || ssid->ieee80211w == MGMT_FRAME_PROTECTION_DEFAULT) {
 		if (wpa_s->conf->pmf == MGMT_FRAME_PROTECTION_OPTIONAL &&
 		    !(wpa_s->drv_enc & WPA_DRIVER_CAPA_ENC_BIP)) {
@@ -9259,9 +9366,19 @@ int wpas_get_ssid_pmf(struct wpa_supplicant *wpa_s, struct wpa_ssid *ssid)
 enum sae_pwe wpas_get_ssid_sae_pwe(struct wpa_supplicant *wpa_s,
 				   struct wpa_ssid *ssid)
 {
+	enum sae_pwe sae_pwe;
+
 	if (!ssid || ssid->sae_pwe == DEFAULT_SAE_PWE)
-		return wpa_s->conf->sae_pwe;
-	return ssid->sae_pwe;
+		sae_pwe = wpa_s->conf->sae_pwe;
+	else
+		sae_pwe = ssid->sae_pwe;
+
+	/* The PQC AKMs are used only with H2E */
+	if (ssid && wpa_key_mgmt_pqc(ssid->key_mgmt) &&
+	    sae_pwe == SAE_PWE_HUNT_AND_PECK)
+		sae_pwe = SAE_PWE_BOTH;
+
+	return sae_pwe;
 }
 
 

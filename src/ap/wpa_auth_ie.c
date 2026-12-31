@@ -10,6 +10,7 @@
 
 #include "utils/common.h"
 #include "common/ieee802_11_defs.h"
+#include "common/wpa_pqc.h"
 #include "drivers/driver.h"
 #include "eapol_auth/eapol_auth_sm.h"
 #include "ap_config.h"
@@ -247,7 +248,6 @@ static u8 * rsne_write_data(u8 *buf, size_t len, u8 *pos, int group,
 		pos += RSN_SELECTOR_LEN;
 		num_suites++;
 	}
-/* [Standard Extension Draft] AP advertises PQC capabilities */
 #ifdef CONFIG_PQC
 	if (key_mgmt & WPA_KEY_MGMT_SAE_PQC_512) {
 		RSN_SELECTOR_PUT(pos, RSN_AUTH_KEY_MGMT_SAE_PQC_512);
@@ -915,6 +915,12 @@ wpa_validate_wpa_ie(struct wpa_authenticator *wpa_auth,
 		else if (data.key_mgmt & WPA_KEY_MGMT_PSK_SHA256)
 			selector = RSN_AUTH_KEY_MGMT_PSK_SHA256;
 #ifdef CONFIG_SAE
+#ifdef CONFIG_PQC
+		else if (data.key_mgmt & WPA_KEY_MGMT_SAE_PQC_768)
+			selector = RSN_AUTH_KEY_MGMT_SAE_PQC_768;
+		else if (data.key_mgmt & WPA_KEY_MGMT_SAE_PQC_512)
+			selector = RSN_AUTH_KEY_MGMT_SAE_PQC_512;
+#endif /* CONFIG_PQC */
 		else if (data.key_mgmt & WPA_KEY_MGMT_SAE)
 			selector = RSN_AUTH_KEY_MGMT_SAE;
 		else if (data.key_mgmt & WPA_KEY_MGMT_SAE_EXT_KEY)
@@ -1037,6 +1043,12 @@ wpa_validate_wpa_ie(struct wpa_authenticator *wpa_auth,
 	else if (key_mgmt & WPA_KEY_MGMT_PSK_SHA256)
 		sm->wpa_key_mgmt = WPA_KEY_MGMT_PSK_SHA256;
 #ifdef CONFIG_SAE
+#ifdef CONFIG_PQC
+	else if (key_mgmt & WPA_KEY_MGMT_SAE_PQC_768)
+		sm->wpa_key_mgmt = WPA_KEY_MGMT_SAE_PQC_768;
+	else if (key_mgmt & WPA_KEY_MGMT_SAE_PQC_512)
+		sm->wpa_key_mgmt = WPA_KEY_MGMT_SAE_PQC_512;
+#endif /* CONFIG_PQC */
 	else if (key_mgmt & WPA_KEY_MGMT_SAE)
 		sm->wpa_key_mgmt = WPA_KEY_MGMT_SAE;
 	else if (key_mgmt & WPA_KEY_MGMT_SAE_EXT_KEY)
@@ -1045,12 +1057,6 @@ wpa_validate_wpa_ie(struct wpa_authenticator *wpa_auth,
 		sm->wpa_key_mgmt = WPA_KEY_MGMT_FT_SAE;
 	else if (key_mgmt & WPA_KEY_MGMT_FT_SAE_EXT_KEY)
 		sm->wpa_key_mgmt = WPA_KEY_MGMT_FT_SAE_EXT_KEY;
-#ifdef CONFIG_PQC
-	else if (key_mgmt & WPA_KEY_MGMT_SAE_PQC_768)
-		sm->wpa_key_mgmt = WPA_KEY_MGMT_SAE_PQC_768;
-	else if (key_mgmt & WPA_KEY_MGMT_SAE_PQC_512)
-		sm->wpa_key_mgmt = WPA_KEY_MGMT_SAE_PQC_512;
-#endif /* CONFIG_PQC */
 #endif /* CONFIG_SAE */
 	else if (key_mgmt & WPA_KEY_MGMT_IEEE8021X)
 		sm->wpa_key_mgmt = WPA_KEY_MGMT_IEEE8021X;
@@ -1082,6 +1088,36 @@ wpa_validate_wpa_ie(struct wpa_authenticator *wpa_auth,
 			   data.pairwise_cipher, MAC2STR(sm->addr));
 		return WPA_INVALID_PAIRWISE;
 	}
+
+#ifdef CONFIG_PQC
+	if (wpa_key_mgmt_pqc(sm->wpa_key_mgmt)) {
+		const struct wpa_pqc_profile *p;
+
+		p = wpa_pqc_get_profile(sm->wpa_key_mgmt);
+		if (!p || version != WPA_PROTO_RSN ||
+		    data.key_mgmt != sm->wpa_key_mgmt) {
+			wpa_printf(MSG_DEBUG,
+				   "PQC: Exactly one AKM has to be selected (0x%x) - "
+				   MACSTR, data.key_mgmt, MAC2STR(sm->addr));
+			return WPA_INVALID_AKMP;
+		}
+		if (data.pairwise_cipher != p->pairwise_cipher) {
+			wpa_printf(MSG_DEBUG,
+				   "PQC: Pairwise cipher 0x%x is not allowed with the selected AKM - "
+				   MACSTR, data.pairwise_cipher,
+				   MAC2STR(sm->addr));
+			return WPA_INVALID_PAIRWISE;
+		}
+		if (!(data.capabilities & WPA_CAPABILITY_MFPC) ||
+		    !(data.capabilities & WPA_CAPABILITY_OCVC) ||
+		    !wpa_auth->conf.ocv) {
+			wpa_printf(MSG_DEBUG,
+				   "PQC: Management frame protection and OCV are required - "
+				   MACSTR, MAC2STR(sm->addr));
+			return WPA_MGMT_FRAME_PROTECTION_VIOLATION;
+		}
+	}
+#endif /* CONFIG_PQC */
 
 	if (wpa_auth->conf.ieee80211w == MGMT_FRAME_PROTECTION_REQUIRED) {
 		if (!(data.capabilities & WPA_CAPABILITY_MFPC)) {

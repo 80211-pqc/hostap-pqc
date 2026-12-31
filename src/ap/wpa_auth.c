@@ -25,6 +25,7 @@
 #include "crypto/sha384.h"
 #include "crypto/sha512.h"
 #include "crypto/random.h"
+#include "common/wpa_pqc.h"
 #include "eapol_auth/eapol_auth_sm.h"
 #include "drivers/driver.h"
 #include "ap_config.h"
@@ -35,10 +36,6 @@
 #include "wpa_auth_i.h"
 #include "wpa_auth_ie.h"
 
-/* [Standard Extension Draft] Liboqs Header */
-#ifdef CONFIG_PQC
-#include <oqs/oqs.h>
-#endif /* CONFIG_PQC */
 
 
 #define STATE_MACHINE_DATA struct wpa_state_machine
@@ -51,6 +48,10 @@ static void wpa_send_eapol_timeout(void *eloop_ctx, void *timeout_ctx);
 static int wpa_sm_step(struct wpa_state_machine *sm);
 static int wpa_verify_key_mic(int akmp, size_t pmk_len, struct wpa_ptk *PTK,
 			      u8 *data, size_t data_len);
+static void wpa_replay_counter_mark_invalid(struct wpa_key_replay_counter *ctr,
+					    const u8 *replay_counter);
+static int wpa_replay_counter_valid(struct wpa_key_replay_counter *ctr,
+				     const u8 *replay_counter);
 #ifdef CONFIG_FILS
 static int wpa_aead_decrypt(struct wpa_state_machine *sm, struct wpa_ptk *ptk,
 			    u8 *buf, size_t buf_len, u16 *_key_data_len);
@@ -58,6 +59,7 @@ static struct wpabuf * fils_prepare_plainbuf(struct wpa_state_machine *sm,
 					     const struct wpabuf *hlp);
 #endif /* CONFIG_FILS */
 static void wpa_sm_call_step(void *eloop_ctx, void *timeout_ctx);
+static void wpa_auth_pqc_clear(struct wpa_state_machine *sm);
 static void wpa_group_sm_step(struct wpa_authenticator *wpa_auth,
 			      struct wpa_group *group);
 static void wpa_request_new_ptk(struct wpa_state_machine *sm);
@@ -1148,22 +1150,7 @@ static void wpa_free_sta_sm(struct wpa_state_machine *sm)
 	wpabuf_clear_free(sm->dpp_z);
 #endif /* CONFIG_DPP2 */
 
-	/* [Standard Extension Draft] Clean up PQC private key
-	 * Private Key: Securely erase decapsulation key from memory
-	 * Note: Ciphertext is transient (parsed in ie struct, not stored in sm)
-	 */
-#ifdef CONFIG_PQC
-
-	if (sm->kyber_privkey) {
-		bin_clear_free(sm->kyber_privkey, sm->kyber_privkey_len);
-		sm->kyber_privkey = NULL;
-  }
-  if (sm->kyber_shared_secret) {
-    bin_clear_free(sm->kyber_shared_secret, sm->kyber_shared_secret_len);
-    sm->kyber_shared_secret = NULL;
-	}
-#endif /* CONFIG_PQC */
-
+	wpa_auth_pqc_clear(sm);
 
 	bin_clear_free(sm, sizeof(*sm));
 }
@@ -1540,6 +1527,192 @@ static bool wpa_auth_valid_key_desc_ver(struct wpa_authenticator *wpa_auth,
 }
 
 
+#ifdef CONFIG_PQC
+
+/*
+ * Pending record of a WPA3-PQC 4-way handshake. This is allocated when the
+ * first EAPOL-Key message 1/4 of an attempt is built and it is used for all the
+ * retransmissions of that message, i.e., ek and ANonce do not change during an
+ * attempt. The replay counters are in sm->key_replay.
+ */
+struct wpa_auth_pqc {
+	const struct wpa_pqc_profile *profile;
+	bool dk_valid;		/* false once Decaps has been called */
+	bool m2_verified;	/* message 2/4 passed MIC verification */
+	u8 dk[WPA_PQC_DK_MAX_LEN];
+	u8 ek[WPA_PQC_EK_MAX_LEN];
+	u8 ek_hash[WPA_PQC_HASH_MAX_LEN];
+
+	/* Following are valid only if m2_verified == true */
+	u8 ctx0_hash[WPA_PQC_HASH_MAX_LEN];
+	u8 cs0[WPA_PQC_HASH_MAX_LEN];
+	u8 ct[WPA_PQC_CT_MAX_LEN];
+};
+
+
+static void wpa_auth_pqc_clear(struct wpa_state_machine *sm)
+{
+	bin_clear_free(sm->pqc, sizeof(*sm->pqc));
+	sm->pqc = NULL;
+}
+
+
+/* Start a new attempt: a fresh ML-KEM key pair for the current ANonce */
+static int wpa_auth_pqc_start(struct wpa_state_machine *sm)
+{
+	const struct wpa_pqc_profile *p;
+	struct wpa_auth_pqc *pqc;
+
+	wpa_auth_pqc_clear(sm);
+
+	p = wpa_pqc_get_profile(sm->wpa_key_mgmt);
+	if (!p)
+		return -1;
+
+	pqc = os_zalloc(sizeof(*pqc));
+	if (!pqc)
+		return -1;
+	pqc->profile = p;
+	if (wpa_pqc_keygen(p, pqc->ek, pqc->dk) < 0 ||
+	    wpa_pqc_hash(p, pqc->ek, p->ek_len, pqc->ek_hash) < 0) {
+		wpa_printf(MSG_ERROR, "PQC: ML-KEM key generation failed");
+		bin_clear_free(pqc, sizeof(*pqc));
+		return -1;
+	}
+	pqc->dk_valid = true;
+	sm->pqc = pqc;
+
+	/* Only a response to message 1/4 of this attempt is acceptable */
+	wpa_replay_counter_mark_invalid(sm->key_replay, NULL);
+
+	return 0;
+}
+
+
+/*
+ * Verify EAPOL-Key message 2/4. This runs the cheapest check first and does not
+ * change any state on failure, so a forged frame cannot consume the pending
+ * decapsulation key.
+ */
+static int wpa_auth_pqc_verify_m2(struct wpa_state_machine *sm,
+				  const struct wpa_eapol_key *key,
+				  u16 key_info, const u8 *key_data,
+				  size_t key_data_len,
+				  u8 *data, size_t data_len)
+{
+	struct wpa_auth_pqc *pqc = sm->pqc;
+	const struct wpa_pqc_profile *p;
+	struct wpa_ptk ptk0;
+	u8 ctx0_hash[WPA_PQC_HASH_MAX_LEN], cs0[WPA_PQC_HASH_MAX_LEN];
+	u8 *ct;
+	int ret = -1;
+
+	/* Step 0: No ciphertext has been decapsulated in this attempt */
+	if (!pqc || !pqc->dk_valid || pqc->m2_verified ||
+	    pqc->profile->akmp != sm->wpa_key_mgmt ||
+	    (sm->wpa_ptk_state != WPA_PTK_PTKSTART &&
+	     sm->wpa_ptk_state != WPA_PTK_PTKCALCNEGOTIATING)) {
+		wpa_auth_vlogger(sm->wpa_auth, wpa_auth_get_spa(sm),
+				 LOGGER_DEBUG,
+				 "PQC: discard EAPOL-Key msg 2/4 - no attempt waiting for it");
+		return -1;
+	}
+	p = pqc->profile;
+
+	if (!(key_info & WPA_KEY_INFO_MIC) ||
+	    (key_info & (WPA_KEY_INFO_ACK | WPA_KEY_INFO_ENCR_KEY_DATA))) {
+		wpa_printf(MSG_DEBUG,
+			   "PQC: discard EAPOL-Key msg 2/4 - invalid key_info 0x%x",
+			   key_info);
+		return -1;
+	}
+
+	/* Step 1: Replay counter matches a message 1/4 of this attempt */
+	if (!wpa_replay_counter_valid(sm->key_replay, key->replay_counter)) {
+		wpa_auth_vlogger(sm->wpa_auth, wpa_auth_get_spa(sm),
+				 LOGGER_DEBUG,
+				 "PQC: discard EAPOL-Key msg 2/4 - unexpected replay counter");
+		return -1;
+	}
+
+	/* Step 2: Exactly one valid PQC-KDE group */
+	ct = os_malloc(p->ct_len);
+	if (!ct)
+		return -1;
+	os_memset(&ptk0, 0, sizeof(ptk0));
+	if (wpa_pqc_parse_kdes(p, WPA_PQC_SUBTYPE_CT, key_data, key_data_len,
+			       ct) < 0) {
+		wpa_auth_vlogger(sm->wpa_auth, wpa_auth_get_spa(sm),
+				 LOGGER_INFO,
+				 "PQC: discard EAPOL-Key msg 2/4 - no valid ML-KEM ciphertext");
+		goto out;
+	}
+
+	/* Step 3: MIC with KCK0 that is bound to the ek that we sent */
+	ptk0.kck_len = p->kck_len;
+	if (wpa_pqc_derive_bootstrap(p, sm->PMK, sm->pmk_len,
+				     wpa_auth_get_aa(sm), wpa_auth_get_spa(sm),
+				     sm->ANonce, key->key_nonce,
+				     pqc->ek_hash, ctx0_hash, ptk0.kck,
+				     cs0) < 0 ||
+	    wpa_verify_key_mic(sm->wpa_key_mgmt, sm->pmk_len, &ptk0,
+			       data, data_len) < 0) {
+		wpa_auth_vlogger(sm->wpa_auth, wpa_auth_get_spa(sm),
+				 LOGGER_INFO,
+				 "PQC: discard EAPOL-Key msg 2/4 - invalid MIC");
+		goto out;
+	}
+
+	os_memcpy(pqc->ctx0_hash, ctx0_hash, p->hash_len);
+	os_memcpy(pqc->cs0, cs0, p->hash_len);
+	os_memcpy(pqc->ct, ct, p->ct_len);
+	pqc->m2_verified = true;
+	ret = 0;
+out:
+	os_free(ct);
+	forced_memzero(&ptk0, sizeof(ptk0));
+	forced_memzero(cs0, sizeof(cs0));
+	return ret;
+}
+
+
+/*
+ * Decapsulate and derive the hybrid PTK. This is called after all the other
+ * checks for message 2/4 have passed. dk is erased regardless of the result.
+ */
+static int wpa_auth_pqc_derive_ptk(struct wpa_state_machine *sm,
+				   struct wpa_ptk *ptk)
+{
+	struct wpa_auth_pqc *pqc = sm->pqc;
+	u8 ss[WPA_PQC_SS_LEN];
+	int ret = -1;
+
+	if (!pqc || !pqc->m2_verified || !pqc->dk_valid)
+		return -1;
+
+	pqc->dk_valid = false;
+	ret = wpa_pqc_decaps(pqc->profile, pqc->dk, pqc->ct, ss);
+	forced_memzero(pqc->dk, sizeof(pqc->dk));
+	if (ret == 0)
+		ret = wpa_pqc_derive_ptk(pqc->profile, sm->PMK, sm->pmk_len,
+					 sm->pairwise, pqc->ctx0_hash,
+					 pqc->cs0, pqc->ct, ss, ptk);
+	forced_memzero(ss, sizeof(ss));
+	forced_memzero(pqc->cs0, sizeof(pqc->cs0));
+	if (ret < 0)
+		wpa_printf(MSG_ERROR, "PQC: Failed to derive hybrid PTK");
+	return ret;
+}
+
+#else /* CONFIG_PQC */
+
+static void wpa_auth_pqc_clear(struct wpa_state_machine *sm)
+{
+}
+
+#endif /* CONFIG_PQC */
+
+
 static bool wpa_auth_valid_request_counter(struct wpa_authenticator *wpa_auth,
 					   struct wpa_state_machine *sm,
 					   const u8 *replay_counter)
@@ -1772,6 +1945,15 @@ void wpa_receive(struct wpa_authenticator *wpa_auth,
 		msgtxt = "2/4 Pairwise";
 	}
 
+#ifdef CONFIG_PQC
+	/* This is done before wpa_auth_valid_counter() to skip the workaround
+	 * that accepts a new SNonce after EAPOL-Key msg 3/4 has been sent. */
+	if (msg == PAIRWISE_2 && wpa_key_mgmt_pqc(sm->wpa_key_mgmt) &&
+	    wpa_auth_pqc_verify_m2(sm, key, key_info, key_data,
+				   key_data_length, data, data_len) < 0)
+		goto out;
+#endif /* CONFIG_PQC */
+
 	if (!wpa_auth_valid_counter(wpa_auth, sm, key, msg, msgtxt))
 		goto out;
 
@@ -1994,154 +2176,8 @@ void wpa_receive(struct wpa_authenticator *wpa_auth,
 	sm->EAPOLKeyReceived = true;
 	sm->EAPOLKeyPairwise = !!(key_info & WPA_KEY_INFO_KEY_TYPE);
 	sm->EAPOLKeyRequest = !!(key_info & WPA_KEY_INFO_REQUEST);
-	if (msg == PAIRWISE_2){
+	if (msg == PAIRWISE_2)
 		os_memcpy(sm->SNonce, key->key_nonce, WPA_NONCE_LEN);
-  
-#ifdef CONFIG_PQC
-    /* [Standard Extension Draft] Kyber Message 2 Decapsulation */
-    if (sm->wpa_key_mgmt & (WPA_KEY_MGMT_SAE_PQC_512 | WPA_KEY_MGMT_SAE_PQC_768)) {
-        struct wpa_eapol_ie_parse kde;
-        bool decaps_success = false;
-        u8 temp_prk[SHA384_MAC_LEN];
-        os_memset(temp_prk, 0, sizeof(temp_prk));
-        size_t temp_prk_len = 0;
-        
-        os_memset(&kde, 0, sizeof(kde));
-        
-        /* 1. Parse and reassemble Ciphertext fragments */
-        if (wpa_parse_kde_ies(key_data, key_data_length, &kde) == 0 && 
-            kde.kyber_ciphertext && kde.kyber_ciphertext_len > 0 &&
-            sm->kyber_privkey) {
-            
-            wpa_printf(MSG_DEBUG, 
-                       "PQC: Ciphertext reassembled (%zu bytes). Starting Decapsulation...",
-                       kde.kyber_ciphertext_len);
-            
-            const char *kem_alg_name = 
-                (sm->wpa_key_mgmt & WPA_KEY_MGMT_SAE_PQC_768) ? 
-                OQS_KEM_alg_kyber_768 : OQS_KEM_alg_kyber_512;
-            
-            OQS_KEM *kem = OQS_KEM_new(kem_alg_name);
-            if (kem) {
-                /* 2. Validate ciphertext length */
-                if (kde.kyber_ciphertext_len == kem->length_ciphertext) {
-                    
-                    /* 3. Clean up old shared secret */
-                    if (sm->kyber_shared_secret) {
-                        bin_clear_free(sm->kyber_shared_secret, 
-                                      sm->kyber_shared_secret_len);
-                    }
-                    sm->kyber_shared_secret = os_zalloc(kem->length_shared_secret);
-                    sm->kyber_shared_secret_len = 0;
-                    
-                    if (!sm->kyber_shared_secret) {
-                        wpa_printf(MSG_ERROR, "PQC: Memory allocation failed");
-                    } else if (OQS_KEM_decaps(kem, sm->kyber_shared_secret, 
-					                          kde.kyber_ciphertext, 
-					                          sm->kyber_privkey) == OQS_SUCCESS) {
-						/* 4. Decapsulation success */
-						sm->kyber_shared_secret_len = kem->length_shared_secret;
-						decaps_success = true;
-						wpa_printf(MSG_DEBUG, "PQC: Decapsulation successful! SS derived (%zu bytes)", 
-						           sm->kyber_shared_secret_len);
-
-						/* ========================================================== */
-						/* [Standard Extension Draft] Hybrid PMK Derivation (HKDF)    */
-						/* ========================================================== */
-						
-						/* Step 1: IKM = ss_Kyber || PMK_SAE */
-						size_t ikm_len = sm->kyber_shared_secret_len + sm->pmk_len;
-						u8 *ikm = os_malloc(ikm_len);
-						
-						if (!ikm) {
-							wpa_printf(MSG_ERROR, "PQC: IKM allocation failed");
-							decaps_success = false;
-							goto pqc_cleanup; /* 하단의 cleanup 레이블로 이동 */
-						}
-						
-						os_memcpy(ikm, sm->kyber_shared_secret, sm->kyber_shared_secret_len);
-						os_memcpy(ikm + sm->kyber_shared_secret_len, sm->PMK, sm->pmk_len);
-						
-						/* Step 2: Salt = SHA-XXX("WPA3-PQC-Hybrid" || ANonce || SNonce)
-						 * kyber768 → SHA-384, kyber512 → SHA-256 */
-						int use_768 = !!(sm->wpa_key_mgmt & WPA_KEY_MGMT_SAE_PQC_768);
-						size_t prk_len = use_768 ? SHA384_MAC_LEN : SHA256_MAC_LEN;
-						u8 salt[SHA384_MAC_LEN];
-						const u8 *salt_parts[3];
-						size_t salt_lens[3];
-						salt_parts[0] = (const u8 *) PQC_HKDF_SALT_LABEL;
-						salt_lens[0] = PQC_HKDF_SALT_LABEL_LEN;
-						salt_parts[1] = sm->ANonce;
-						salt_lens[1] = WPA_NONCE_LEN;
-						salt_parts[2] = sm->SNonce;
-						salt_lens[2] = WPA_NONCE_LEN;
-						if (use_768)
-							sha384_vector(3, salt_parts, salt_lens, salt);
-						else
-							sha256_vector(3, salt_parts, salt_lens, salt);
-
-						/* Step 3: HKDF-Extract → PRK (직접 temp_prk에 저장) */
-						if (use_768)
-							hmac_sha384(salt, SHA384_MAC_LEN, ikm, ikm_len, temp_prk);
-						else
-							hmac_sha256(salt, SHA256_MAC_LEN, ikm, ikm_len, temp_prk);
-						temp_prk_len = prk_len;
-
-						wpa_printf(MSG_DEBUG, "PQC: Hybrid PMK derived and stored (AP) - will commit after cleanup");
-
-						/* Secure erase temporaries */
-						bin_clear_free(ikm, ikm_len);
-						os_memset(salt, 0, sizeof(salt));
-						/* ========================================================== */
-
-					} else {
-                        wpa_printf(MSG_ERROR, "PQC: Decapsulation failed");
-                        bin_clear_free(sm->kyber_shared_secret, sm->kyber_shared_secret_len);
-                        sm->kyber_shared_secret = NULL;
-                        sm->kyber_shared_secret_len = 0;
-                    }
-                } else {
-                    wpa_printf(MSG_ERROR, 
-                               "PQC: Invalid Ciphertext length (expected=%zu, got=%zu)",
-                               kem->length_ciphertext, kde.kyber_ciphertext_len);
-                }
-                OQS_KEM_free(kem);
-            }
-        }
-        pqc_cleanup:
-        
-        /* 5. Securely erase private key (success or failure) */
-        if (sm->kyber_privkey) {
-            bin_clear_free(sm->kyber_privkey, sm->kyber_privkey_len);
-            sm->kyber_privkey = NULL;
-            sm->kyber_privkey_len = 0;
-        }
-        
-        /* 6. Always free parsing buffer */
-        if (kde.kyber_ciphertext) {
-            os_free(kde.kyber_ciphertext);
-            kde.kyber_ciphertext = NULL;
-        }
-        
-        /* 7. Abort on decapsulation failure */
-        if (!decaps_success) {
-            wpa_auth_vlogger(wpa_auth, sm->addr, LOGGER_INFO,
-                            "PQC decapsulation failed - rejecting msg 2/4");
-            goto out;
-        }
-
-        /* 8. Store Hybrid PMK in pqc_tpmk - commit after Msg 2/4 MIC verification.
-         * Reason: sm->pmk_len must stay at 32 (SAE PMK) during PTKCALCNEGOTIATING
-         * so mic_len=16 matches what the STA sent in Msg 2/4.
-         * After MIC verification succeeds, PTKCALCNEGOTIATING will commit pqc_tpmk
-         * and re-derive PTK from the Hybrid PMK for Msg 3/4. */
-        os_memcpy(sm->pqc_tpmk, temp_prk, temp_prk_len);
-        sm->pqc_tpmk_len = temp_prk_len;
-        forced_memzero(temp_prk, sizeof(temp_prk));
-        wpa_printf(MSG_DEBUG, "PQC: Hybrid PMK stored pending MIC verification (AP)");
-    }
-#endif /* CONFIG_PQC */
-  }
 	wpa_sm_step(sm);
 
 out:
@@ -2460,140 +2496,10 @@ static void wpa_send_eapol(struct wpa_authenticator *wpa_auth,
 	int pairwise = key_info & WPA_KEY_INFO_KEY_TYPE;
 	u32 ctr;
 
-/* [Standard Extension Draft] 
- * Variables for PQC (Kyber) Key Injection 
- */
-#ifdef CONFIG_PQC
-
-
-	u8 *kyber_kde = NULL;       /* 확장된 KDE 버퍼 */
-	size_t kyber_kde_len = 0;
-	u8 *pqc_pubkey = NULL;      /* Kyber 공개키 */
-	u8 *pqc_privkey = NULL;     /* Kyber 비밀키 */
-	size_t pubkey_len = 0;
-	size_t privkey_len = 0;
-
-#endif /* CONFIG_PQC */
-
-
 	if (!sm)
 		return;
 
 	ctr = pairwise ? sm->TimeoutCtr : sm->GTimeoutCtr;
-
-#ifdef CONFIG_PQC
-	/* [Standard Extension Draft] Kyber Key Injection Logic
-	 * Condition: Msg 1 (Pairwise && ACK && !MIC && First Attempt)
-	 */
-	if (pairwise && (key_info & WPA_KEY_INFO_ACK) &&
-	    !(key_info & WPA_KEY_INFO_MIC) && (ctr == 1)) {
-
-		if (sm->wpa_key_mgmt & (WPA_KEY_MGMT_SAE_PQC_512 | WPA_KEY_MGMT_SAE_PQC_768)) {
-			
-			wpa_printf(MSG_DEBUG, "PQC: Generating Kyber Keypair for Msg 1...");
-
-			/* 1. Algorithm Selection & Type Definition */
-			const char *kem_alg_name = NULL;
-			u8 type_suite = 0; /* Data Type: 0x1F(31) or 0x20(32) */
-
-			if (sm->wpa_key_mgmt & WPA_KEY_MGMT_SAE_PQC_768) {
-				kem_alg_name = OQS_KEM_alg_kyber_768;
-				type_suite = RSN_KEY_DATA_PQC_768_TYPE; /* 0x20(32) */
-			} else {
-				kem_alg_name = OQS_KEM_alg_kyber_512;
-				type_suite = RSN_KEY_DATA_PQC_512_TYPE; /* 0x1F(31) */
-			}
-
-			/* 2. Init & Alloc */
-			OQS_KEM *kem = OQS_KEM_new(kem_alg_name);
-			if (!kem) {
-				wpa_printf(MSG_ERROR, "PQC: OQS init failed");
-				goto pqc_error;
-			}
-
-			pubkey_len = kem->length_public_key;
-			privkey_len = kem->length_secret_key;
-			pqc_pubkey = os_zalloc(pubkey_len);
-			pqc_privkey = os_zalloc(privkey_len);
-
-			if (!pqc_pubkey || !pqc_privkey) {
-				wpa_printf(MSG_ERROR, "PQC: Memory alloc failed");
-				OQS_KEM_free(kem);
-				goto pqc_error;
-			}
-
-			/* 3. Generate Keypair */
-			if (OQS_KEM_keypair(kem, pqc_pubkey, pqc_privkey) != OQS_SUCCESS) {
-				wpa_printf(MSG_ERROR, "PQC: Keygen failed");
-				OQS_KEM_free(kem);
-				goto pqc_error;
-			}
-			OQS_KEM_free(kem);
-
-			/* 4. Create Expanded KDE with Optimized Size */
-			kyber_kde = os_zalloc(kde_len + pubkey_len + PQC_KDE_HEADER_OVERHEAD);
-			if (kyber_kde) {
-				u8 *pos = kyber_kde;
-
-				if (kde && kde_len > 0) {
-					os_memcpy(pos, kde, kde_len);
-					pos += kde_len;
-				}
-
-				/* Fragment Kyber PubKey with Control Bitmask */
-				size_t left = pubkey_len;
-				u8 *kpos = pqc_pubkey;
-				u8 frag_seq = 0; /* Sequence Number (0~7) */
-
-				while (left > 0) {
-					size_t chunk = (left > PQC_KDE_MAX_FRAGMENT) ? 
-					               PQC_KDE_MAX_FRAGMENT : left;
-					
-					/* Control Byte Construction 
-					 * Bit 0:   More Fragments (1=continues, 0=last)
-           * Bit 1-3: Sequence (0-7)
-           * Bit 4-7: Reserved (must be 0)
-           */
-					u8 control = (frag_seq & 0x07) << 1; 
-					if (left > chunk) {
-						control |= 0x01; /* More Fragments */
-					}
-					
-					*pos++ = WLAN_EID_VENDOR_SPECIFIC; 
-					*pos++ = 6 + chunk; /* Len: OUI(3)+Type(1)+Sub(1)+Ctrl(1)+Data */
-					*pos++ = 0x00; *pos++ = 0x0f; *pos++ = 0xac; /* OUI */
-					*pos++ = type_suite; /* Data Type (0x20 or 0x21) */
-					*pos++ = 1;          /* Subtype 1 (Pub) */
-					*pos++ = control;    /* Control Field (Bitmask) */
-					
-					os_memcpy(pos, kpos, chunk);
-					pos += chunk; 
-					kpos += chunk; 
-					left -= chunk;
-					frag_seq++;
-				}
-				
-				kyber_kde_len = pos - kyber_kde;
-				wpa_printf(MSG_DEBUG, 
-				           "PQC: Kyber PubKey attached (%zu bytes, %u fragments)", 
-				           kyber_kde_len, frag_seq);
-			}
-
-			/* 5. Store Private Key in SM */
-			if (sm->kyber_privkey) bin_clear_free(sm->kyber_privkey, sm->kyber_privkey_len);
-			sm->kyber_privkey = pqc_privkey;
-			sm->kyber_privkey_len = privkey_len;
-			pqc_privkey = NULL; 
-			
-			os_free(pqc_pubkey);
-			pqc_pubkey = NULL;
-		}
-	}
-
-pqc_error:
-	if (pqc_pubkey) os_free(pqc_pubkey);
-	if (pqc_privkey) bin_clear_free(pqc_privkey, privkey_len);
-#endif /* CONFIG_PQC */
 
 #ifdef CONFIG_TESTING_OPTIONS
 	/* When delay_eapol_tx is true, delay the EAPOL-Key transmission by
@@ -2607,26 +2513,8 @@ pqc_error:
 	}
 #endif /* CONFIG_TESTING_OPTIONS */
 
-
-
-	/* [Standard Extension Draft] 
-	 * Call worker with modified KDE (kyber_kde) if available 
-	 */
-	__wpa_send_eapol(wpa_auth, sm, key_info, key_rsc, nonce,
-#ifdef CONFIG_PQC
-			 (kyber_kde ? kyber_kde : kde), 
-			 (kyber_kde ? kyber_kde_len : kde_len),
-#else
-			 kde, kde_len,
-#endif /* CONFIG_PQC */
+	__wpa_send_eapol(wpa_auth, sm, key_info, key_rsc, nonce, kde, kde_len,
 			 keyidx, encr, 0);
-
-#ifdef CONFIG_PQC
-	/* Clean up temporary buffer */
-	if (kyber_kde) os_free(kyber_kde);
-#endif /* CONFIG_PQC */
-
-
 #ifdef CONFIG_TESTING_OPTIONS
 skip_tx:
 #endif /* CONFIG_TESTING_OPTIONS */
@@ -2734,6 +2622,7 @@ int wpa_auth_sm_event(struct wpa_state_machine *sm, enum wpa_event event)
 		sm->DeauthenticationRequest = true;
 		os_memset(sm->PMK, 0, sizeof(sm->PMK));
 		sm->pmk_len = 0;
+		wpa_auth_pqc_clear(sm);
 #ifdef CONFIG_IEEE80211R_AP
 		os_memset(sm->xxkey, 0, sizeof(sm->xxkey));
 		sm->xxkey_len = 0;
@@ -2870,6 +2759,7 @@ SM_STATE(WPA_PTK, INITIALIZE)
 	}
 
 	sm->keycount = 0;
+	wpa_auth_pqc_clear(sm);
 	if (sm->GUpdateStationKeys)
 		wpa_gkeydone_sta(sm);
 	if (sm->wpa == WPA_VERSION_WPA)
@@ -2896,6 +2786,7 @@ SM_STATE(WPA_PTK, DISCONNECT)
 	u16 reason = sm->disconnect_reason;
 
 	SM_ENTRY_MA(WPA_PTK, DISCONNECT, wpa_ptk);
+	wpa_auth_pqc_clear(sm);
 	sm->Disconnect = false;
 	sm->disconnect_reason = 0;
 	if (!reason)
@@ -2962,6 +2853,7 @@ SM_STATE(WPA_PTK, AUTHENTICATION2)
 
 	wpa_group_ensure_init(sm->wpa_auth, sm->group);
 	sm->ReAuthenticationRequest = false;
+	wpa_auth_pqc_clear(sm);
 
 	/*
 	 * Definition of ANonce selection in IEEE Std 802.11i-2004 is somewhat
@@ -2990,6 +2882,7 @@ SM_STATE(WPA_PTK, AUTHENTICATION2)
 
 static int wpa_auth_sm_ptk_update(struct wpa_state_machine *sm)
 {
+	wpa_auth_pqc_clear(sm);
 	if (random_get_bytes(sm->ANonce, WPA_NONCE_LEN)) {
 		wpa_printf(MSG_ERROR,
 			   "WPA: Failed to get random data for ANonce");
@@ -3138,6 +3031,18 @@ SM_STATE(WPA_PTK, PTKSTART)
 		return;
 	}
 
+#ifdef CONFIG_PQC
+	if (wpa_key_mgmt_pqc(sm->wpa_key_mgmt)) {
+		/* The first transmission in an attempt generates the ML-KEM key
+		 * pair and retransmissions use the same one. */
+		if ((!sm->pqc && wpa_auth_pqc_start(sm) < 0) ||
+		    !sm->pqc->dk_valid) {
+			sm->Disconnect = true;
+			return;
+		}
+		buf_len += wpa_pqc_kdes_len(sm->pqc->profile->ek_len);
+	}
+#endif /* CONFIG_PQC */
 #ifdef CONFIG_IEEE80211BE
 	if (sm->mld_assoc_link_id >= 0)
 		buf_len += 2 + RSN_SELECTOR_LEN + ETH_ALEN;
@@ -3252,6 +3157,17 @@ SM_STATE(WPA_PTK, PTKSTART)
 		kde_len += 2 + RSN_SELECTOR_LEN + ETH_ALEN;
 	}
 #endif /* CONFIG_IEEE80211BE */
+
+#ifdef CONFIG_PQC
+	if (sm->pqc && wpa_key_mgmt_pqc(sm->wpa_key_mgmt)) {
+		wpa_printf(MSG_DEBUG,
+			   "PQC: Add %s encapsulation key into msg 1/4",
+			   sm->pqc->profile->kem_alg);
+		kde_len = wpa_pqc_add_kdes(buf + kde_len, sm->pqc->profile,
+					   WPA_PQC_SUBTYPE_EK, sm->pqc->ek,
+					   sm->pqc->profile->ek_len) - buf;
+	}
+#endif /* CONFIG_PQC */
 
 #ifdef CONFIG_TESTING_OPTIONS
 	if (conf->eapol_m1_elements) {
@@ -4105,6 +4021,15 @@ SM_STATE(WPA_PTK, PTKCALCNEGOTIATING)
 			pmk_len = sm->pmksa->pmk_len;
 		}
 
+#ifdef CONFIG_PQC
+		if (wpa_key_mgmt_pqc(sm->wpa_key_mgmt)) {
+			/* The MIC was verified with KCK0 in wpa_receive(). PTK
+			 * is derived after the remaining checks. */
+			ok = sm->pqc && sm->pqc->m2_verified;
+			break;
+		}
+#endif /* CONFIG_PQC */
+
 		no_kdk = false;
 	try_without_kdk:
 		if (wpa_derive_ptk(sm, sm->SNonce, pmk, pmk_len, &PTK,
@@ -4121,43 +4046,6 @@ SM_STATE(WPA_PTK, PTKCALCNEGOTIATING)
 				sm->pmk_len = pmk_len;
 			}
 			ok = 1;
-#ifdef CONFIG_PQC
-			/* Msg 2/4 MIC verified with SAE PMK (mic_len=16).
-			 * Now commit the Hybrid PMK and re-derive PTK so that
-			 * Msg 3/4 is built using the Hybrid PMK PTK (mic_len=24). */
-			if ((sm->wpa_key_mgmt & (WPA_KEY_MGMT_SAE_PQC_512 |
-						 WPA_KEY_MGMT_SAE_PQC_768)) &&
-			    sm->pqc_tpmk_len > 0) {
-				/* Back up SAE PMK before overwriting — restore if
-				 * PTK re-derivation fails. */
-				u8 sae_pmk_backup[PMK_LEN_MAX];
-				size_t sae_pmk_backup_len = sm->pmk_len;
-				os_memcpy(sae_pmk_backup, sm->PMK, sm->pmk_len);
-
-				os_memcpy(sm->PMK, sm->pqc_tpmk, sm->pqc_tpmk_len);
-				sm->pmk_len = sm->pqc_tpmk_len;
-				forced_memzero(sm->pqc_tpmk, sizeof(sm->pqc_tpmk));
-				sm->pqc_tpmk_len = 0;
-				/* Re-derive PTK from Hybrid PMK for Msg 3/4 */
-				if (wpa_derive_ptk(sm, sm->SNonce, sm->PMK,
-						   sm->pmk_len, &PTK,
-						   owe_ptk_workaround == 2,
-						   pmk_r0, pmk_r1, pmk_r0_name,
-						   &key_len, no_kdk) < 0) {
-					/* Restore SAE PMK so handshake can retry */
-					os_memcpy(sm->PMK, sae_pmk_backup,
-						  sae_pmk_backup_len);
-					sm->pmk_len = sae_pmk_backup_len;
-					forced_memzero(sae_pmk_backup,
-						       sizeof(sae_pmk_backup));
-					ok = 0;
-					break;
-				}
-				forced_memzero(sae_pmk_backup, sizeof(sae_pmk_backup));
-				wpa_printf(MSG_DEBUG,
-					   "PQC: Hybrid PMK committed and PTK re-derived (AP, Msg 3/4)");
-			}
-#endif /* CONFIG_PQC */
 			break;
 		}
 
@@ -4329,18 +4217,19 @@ SM_STATE(WPA_PTK, PTKCALCNEGOTIATING)
 			wpa_auth_logger(wpa_auth, wpa_auth_get_spa(sm),
 					LOGGER_INFO,
 					"Failed to get channel info to validate received OCI in EAPOL-Key 2/4");
-			goto out;
+			goto pqc_fail;
 		}
 
 		if (get_sta_tx_parameters(sm,
 					  channel_width_to_int(ci.chanwidth),
 					  ci.seg1_idx, &tx_chanwidth,
 					  &tx_seg1_idx) < 0)
-			goto out;
+			goto pqc_fail;
 
 		res = ocv_verify_tx_params(kde.oci, kde.oci_len, &ci,
 					   tx_chanwidth, tx_seg1_idx);
-		if (wpa_auth_uses_ocv(sm) == 2 && res == OCI_NOT_FOUND) {
+		if (wpa_auth_uses_ocv(sm) == 2 && res == OCI_NOT_FOUND &&
+		    !wpa_key_mgmt_pqc(sm->wpa_key_mgmt)) {
 			/* Work around misbehaving STAs */
 			wpa_auth_vlogger(wpa_auth, wpa_auth_get_spa(sm),
 					 LOGGER_INFO,
@@ -4356,7 +4245,7 @@ SM_STATE(WPA_PTK, PTKCALCNEGOTIATING)
 					" frame=eapol-key-m2 error=%s",
 					MAC2STR(wpa_auth_get_spa(sm)),
 					ocv_errorstr);
-			goto out;
+			goto pqc_fail;
 		}
 	}
 #endif /* CONFIG_OCV */
@@ -4449,6 +4338,12 @@ SM_STATE(WPA_PTK, PTKCALCNEGOTIATING)
 		goto out;
 	}
 
+#ifdef CONFIG_PQC
+	if (wpa_key_mgmt_pqc(sm->wpa_key_mgmt) &&
+	    wpa_auth_pqc_derive_ptk(sm, &PTK) < 0)
+		goto pqc_fail;
+#endif /* CONFIG_PQC */
+
 	sm->pending_1_of_4_timeout = 0;
 	eloop_cancel_timeout(wpa_send_eapol_timeout, ELOOP_ALL_CTX, sm);
 
@@ -4473,7 +4368,20 @@ SM_STATE(WPA_PTK, PTKCALCNEGOTIATING)
 	os_memcpy(&sm->PTK, &PTK, sizeof(PTK));
 	forced_memzero(&PTK, sizeof(PTK));
 	sm->PTK_valid = true;
+	goto out;
+
+#if defined(CONFIG_OCV) || defined(CONFIG_PQC)
+pqc_fail:
+	/* An authenticated message 2/4 that fails a later check ends the
+	 * attempt with the WPA3-PQC AKMs. */
+	if (wpa_key_mgmt_pqc(sm->wpa_key_mgmt)) {
+		wpa_auth_pqc_clear(sm);
+		wpa_sta_disconnect(wpa_auth, sm->addr,
+				   WLAN_REASON_PREV_AUTH_NOT_VALID);
+	}
+#endif /* CONFIG_OCV || CONFIG_PQC */
 out:
+	forced_memzero(&PTK, sizeof(PTK));
 	forced_memzero(pmk_r0, sizeof(pmk_r0));
 	forced_memzero(pmk_r1, sizeof(pmk_r1));
 	bin_clear_free(key_data_buf, key_data_buf_len);
@@ -5240,6 +5148,7 @@ SM_STATE(WPA_PTK, PTKINITNEGOTIATING)
 
 #ifdef CONFIG_PASN
 		if (sm->wpa_auth->conf.secure_ltf &&
+		    !wpa_key_mgmt_pqc(sm->wpa_key_mgmt) &&
 		    ieee802_11_rsnx_capab(sm->rsnxe,
 					  WLAN_RSNX_CAPAB_SECURE_LTF) &&
 		    wpa_auth_set_ltf_keyseed(sm->wpa_auth, sm->addr,
@@ -5534,6 +5443,7 @@ SM_STATE(WPA_PTK, PTKINITDONE)
 {
 	SM_ENTRY_MA(WPA_PTK, PTKINITDONE, wpa_ptk);
 	sm->EAPOLKeyReceived = false;
+	wpa_auth_pqc_clear(sm);
 
 	if (wpa_auth_validate_ml_kdes_m4(sm) < 0) {
 		wpa_sta_disconnect(sm->wpa_auth, sm->addr,
@@ -5562,6 +5472,7 @@ SM_STATE(WPA_PTK, PTKINITDONE)
 
 #ifdef CONFIG_PASN
 		if (sm->wpa_auth->conf.secure_ltf &&
+		    !wpa_key_mgmt_pqc(sm->wpa_key_mgmt) &&
 		    ieee802_11_rsnx_capab(sm->rsnxe,
 					  WLAN_RSNX_CAPAB_SECURE_LTF) &&
 		    wpa_auth_set_ltf_keyseed(sm->wpa_auth, sm->addr,
@@ -6903,6 +6814,36 @@ int wpa_auth_pmksa_add_preauth(struct wpa_authenticator *wpa_auth,
 
 	return -1;
 }
+
+
+#ifdef CONFIG_PQC
+/**
+ * wpa_auth_pqc_bind_sae - Bind the PMKSA of an SAE exchange to an AKM
+ * @sm: Pointer to RSN state machine data
+ * @pmkid: PMKID from the SAE exchange that preceded this association
+ *
+ * SAE does not indicate the AKM that is going to be used, so the AKM of a PMKSA
+ * is known only once the STA associates.
+ */
+void wpa_auth_pqc_bind_sae(struct wpa_state_machine *sm, const u8 *pmkid)
+{
+	struct rsn_pmksa_cache_entry *entry;
+
+	/* Do not use another PMKSA that might be listed in the RSNE */
+	if (sm->pmksa &&
+	    os_memcmp_const(sm->pmksa->pmkid, pmkid, PMKID_LEN) != 0)
+		sm->pmksa = NULL;
+
+	entry = pmksa_cache_auth_get(sm->wpa_auth->pmksa, sm->addr, pmkid);
+#ifdef CONFIG_IEEE80211BE
+	if (!entry && sm->wpa_auth->ml_pmksa)
+		entry = pmksa_cache_auth_get(sm->wpa_auth->ml_pmksa,
+					     wpa_auth_get_spa(sm), pmkid);
+#endif /* CONFIG_IEEE80211BE */
+	if (entry)
+		entry->akmp = sm->wpa_key_mgmt;
+}
+#endif /* CONFIG_PQC */
 
 
 int wpa_auth_pmksa_add_sae(struct wpa_authenticator *wpa_auth, const u8 *addr,

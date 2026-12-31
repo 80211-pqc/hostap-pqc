@@ -237,14 +237,9 @@ struct wpa_sm {
 
 /* [Standard Extension Draft] */
 #ifdef CONFIG_PQC
-	u8 *kyber_ciphertext;
-	size_t kyber_ciphertext_len;
-	u8 *kyber_shared_secret;
-	size_t kyber_shared_secret_len;
-	u8 pqc_tpmk[SHA384_MAC_LEN]; /* Temporary Hybrid PMK — committed when processing Msg 3/4 */
-	size_t pqc_tpmk_len;
-	u8 pqc_sae_pmk[PMK_LEN_MAX]; /* SAE PMK backup — restored on MIC failure */
-	size_t pqc_sae_pmk_len;
+	/* Attempts waiting for message 3/4; [0] is the most recent one */
+	struct wpa_pqc_attempt *pqc_attempt[2];
+	struct os_reltime pqc_last_attempt;
 #endif /* CONFIG_PQC */
 
 	struct wpa_sm_mlo mlo;

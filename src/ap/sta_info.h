@@ -230,6 +230,10 @@ struct sta_info {
 #ifdef CONFIG_SAE
 	struct sae_data *sae;
 	unsigned int mesh_sae_pmksa_caching:1;
+#ifdef CONFIG_PQC
+	int sae_bound_akm; /* WPA_KEY_MGMT_* of the association that followed
+			    * the SAE exchange; 0 = not yet associated */
+#endif /* CONFIG_PQC */
 #endif /* CONFIG_SAE */
 
 	/* valid only if session_timeout_set == 1 */

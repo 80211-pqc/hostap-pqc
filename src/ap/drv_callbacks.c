@@ -722,6 +722,16 @@ int hostapd_notif_assoc(struct hostapd_data *hapd, const u8 *addr,
 		}
 #endif /* CONFIG_IEEE80211R_AP */
 #ifdef CONFIG_SAE
+#ifdef CONFIG_PQC
+		if (status == WLAN_STATUS_SUCCESS) {
+			status = sae_check_pqc_akm(sta);
+			if (status != WLAN_STATUS_SUCCESS) {
+				reason = WLAN_REASON_AKMP_NOT_VALID;
+				goto fail;
+			}
+		}
+#endif /* CONFIG_PQC */
+
 		if (hapd->conf->sae_pwe == SAE_PWE_BOTH &&
 		    sta->auth_alg == WLAN_AUTH_SAE &&
 		    sta->sae && !sta->sae->h2e &&

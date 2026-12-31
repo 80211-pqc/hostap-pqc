@@ -17,6 +17,7 @@
 #include "common/eapol_common.h"
 #include "common/dhcp.h"
 #include "common/sae.h"
+#include "common/wpa_pqc.h"
 #include "eap_common/eap_wsc_common.h"
 #include "eap_server/eap.h"
 #include "wpa_auth.h"
@@ -1246,10 +1247,120 @@ bool hostapd_config_check_bss_6g(struct hostapd_bss_config *bss)
 }
 
 
+#ifdef CONFIG_PQC
+static int hostapd_config_check_bss_pqc(struct hostapd_bss_config *bss)
+{
+	int akm = bss->wpa_key_mgmt | bss->rsn_override_key_mgmt |
+		bss->rsn_override_key_mgmt_2;
+	int pqc = WPA_KEY_MGMT_SAE_PQC_512 | WPA_KEY_MGMT_SAE_PQC_768;
+	int pairwise = bss->rsn_pairwise | bss->rsn_override_pairwise |
+		bss->rsn_override_pairwise_2;
+	bool pqc_only = !(akm & ~pqc);
+	const struct wpa_pqc_profile *p;
+	int i;
+
+	if (!wpa_key_mgmt_pqc(akm))
+		return 0;
+
+	if (!(bss->wpa & WPA_PROTO_RSN)) {
+		wpa_printf(MSG_ERROR, "PQC: SAE-PQC AKMs require wpa=2");
+		return -1;
+	}
+
+	if (wpa_key_mgmt_ft(akm)) {
+		wpa_printf(MSG_ERROR,
+			   "PQC: FT AKMs cannot be enabled with SAE-PQC AKMs");
+		return -1;
+	}
+
+	if ((akm & WPA_KEY_MGMT_SAE_PQC_768) && !pqc_only)
+		wpa_printf(MSG_WARNING,
+			   "PQC: SAE-PQC-768 is enabled with a legacy AKM; use only SAE-PQC AKMs to prevent downgrade");
+
+#ifndef CONFIG_OCV
+	wpa_printf(MSG_ERROR, "PQC: OCV support is not included in the build");
+	return -1;
+#else /* CONFIG_OCV */
+	if (bss->sae_pwe == SAE_PWE_FORCE_HUNT_AND_PECK) {
+		wpa_printf(MSG_ERROR, "PQC: SAE H2E is required");
+		return -1;
+	}
+	if (bss->sae_pwe == SAE_PWE_HUNT_AND_PECK || pqc_only)
+		bss->sae_pwe = pqc_only ? SAE_PWE_HASH_TO_ELEMENT :
+			SAE_PWE_BOTH;
+
+	if (pqc_only)
+		bss->ieee80211w = MGMT_FRAME_PROTECTION_REQUIRED;
+	else if (bss->ieee80211w == NO_MGMT_FRAME_PROTECTION)
+		bss->ieee80211w = MGMT_FRAME_PROTECTION_OPTIONAL;
+	bss->sae_require_mfp = 1;
+
+	if (!bss->ocv) {
+		wpa_printf(MSG_INFO, "PQC: Enable OCV");
+		bss->ocv = 1;
+	}
+#endif /* CONFIG_OCV */
+
+	if (!bss->sae_groups) {
+		if (akm & ~WPA_KEY_MGMT_SAE_PQC_768)
+			int_array_add_unique(&bss->sae_groups, 19);
+		if ((akm & WPA_KEY_MGMT_SAE_PQC_768) ||
+		    wpa_key_mgmt_sae_ext_key(akm))
+			int_array_add_unique(&bss->sae_groups, 20);
+	}
+
+	for (i = 0; i < 2; i++) {
+		p = wpa_pqc_get_profile(i ? WPA_KEY_MGMT_SAE_PQC_768 :
+					WPA_KEY_MGMT_SAE_PQC_512);
+		if (!(akm & p->akmp))
+			continue;
+
+		if (!int_array_includes(bss->sae_groups, p->sae_group)) {
+			wpa_printf(MSG_ERROR,
+				   "PQC: %s requires group %d in sae_groups",
+				   wpa_key_mgmt_txt(p->akmp, WPA_PROTO_RSN),
+				   p->sae_group);
+			return -1;
+		}
+
+		if (!(pairwise & p->pairwise_cipher)) {
+			wpa_printf(MSG_ERROR,
+				   "PQC: %s requires rsn_pairwise=%s",
+				   wpa_key_mgmt_txt(p->akmp, WPA_PROTO_RSN),
+				   wpa_cipher_txt(p->pairwise_cipher));
+			return -1;
+		}
+
+		/* The group ciphers are shared by all the STAs in the BSS, so
+		 * they are fixed only if there is a single profile. */
+		if (akm != p->akmp)
+			continue;
+		if (bss->wpa_group != p->group_cipher ||
+		    bss->group_mgmt_cipher != p->group_mgmt_cipher) {
+			wpa_printf(MSG_ERROR,
+				   "PQC: %s requires group cipher %s and group management cipher %s",
+				   wpa_key_mgmt_txt(p->akmp, WPA_PROTO_RSN),
+				   wpa_cipher_txt(p->group_cipher),
+				   p->akmp == WPA_KEY_MGMT_SAE_PQC_768 ?
+				   "BIP-GMAC-256" : "AES-128-CMAC");
+			return -1;
+		}
+	}
+
+	return 0;
+}
+#endif /* CONFIG_PQC */
+
+
 static int hostapd_config_check_bss(struct hostapd_bss_config *bss,
 				    struct hostapd_config *conf,
 				    int full_config)
 {
+#ifdef CONFIG_PQC
+	if (full_config && hostapd_config_check_bss_pqc(bss) < 0)
+		return -1;
+#endif /* CONFIG_PQC */
+
 	if (full_config && is_6ghz_op_class(conf->op_class) &&
 	    !hostapd_config_check_bss_6g(bss))
 		return -1;

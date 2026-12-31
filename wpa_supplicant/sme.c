@@ -18,6 +18,7 @@
 #include "common/wpa_common.h"
 #include "common/sae.h"
 #include "common/dpp.h"
+#include "common/wpa_pqc.h"
 #include "rsn_supp/wpa.h"
 #include "rsn_supp/pmksa_cache.h"
 #include "config.h"
@@ -59,6 +60,21 @@ static int sme_set_sae_group(struct wpa_supplicant *wpa_s, bool external)
 {
 	int *groups = wpa_s->conf->sae_groups;
 	int default_groups[] = { 19, 20, 21, 0 };
+	int akmp = external ? wpa_s->sme.ext_auth_key_mgmt : wpa_s->key_mgmt;
+
+#ifdef CONFIG_PQC
+	if (wpa_key_mgmt_pqc(akmp)) {
+		const struct wpa_pqc_profile *p = wpa_pqc_get_profile(akmp);
+
+		/* The group is fixed, so there is no other group to try */
+		if (!p || int_array_includes(wpa_s->sme.sae_rejected_groups,
+					     p->sae_group) ||
+		    sae_set_group(&wpa_s->sme.sae, p->sae_group) < 0)
+			return -1;
+		wpa_s->sme.sae.akmp = akmp;
+		return 0;
+	}
+#endif /* CONFIG_PQC */
 
 	if (!groups || groups[0] <= 0)
 		groups = default_groups;
@@ -76,8 +92,7 @@ static int sme_set_sae_group(struct wpa_supplicant *wpa_s, bool external)
 		    sae_set_group(&wpa_s->sme.sae, group) == 0) {
 			wpa_dbg(wpa_s, MSG_DEBUG, "SME: Selected SAE group %d",
 				wpa_s->sme.sae.group);
-			wpa_s->sme.sae.akmp = external ?
-				wpa_s->sme.ext_auth_key_mgmt : wpa_s->key_mgmt;
+			wpa_s->sme.sae.akmp = akmp;
 			return 0;
 		}
 		wpa_s->sme.sae_group_index++;
@@ -207,6 +222,15 @@ static struct wpabuf * sme_auth_build_sae_commit(struct wpa_supplicant *wpa_s,
 	if (wpa_key_mgmt_sae_ext_key(key_mgmt) &&
 	    sae_pwe != SAE_PWE_FORCE_HUNT_AND_PECK)
 		use_pt = 1;
+	if (wpa_key_mgmt_pqc(key_mgmt)) {
+		if (sae_pwe == SAE_PWE_FORCE_HUNT_AND_PECK ||
+		    !(rsnxe_capa & BIT(WLAN_RSNX_CAPAB_SAE_H2E))) {
+			wpa_printf(MSG_DEBUG,
+				   "PQC: SAE H2E is required, but not available");
+			goto fail;
+		}
+		use_pt = 1;
+	}
 	if (bss && is_6ghz_freq(bss->freq) &&
 	    sae_pwe != SAE_PWE_FORCE_HUNT_AND_PECK)
 		use_pt = 1;
@@ -1519,6 +1543,12 @@ static bool is_sae_key_mgmt_suite(struct wpa_supplicant *wpa_s, u32 suite)
 		wpa_s->sme.ext_auth_key_mgmt = WPA_KEY_MGMT_SAE_EXT_KEY;
 	else if (suite == RSN_AUTH_KEY_MGMT_FT_SAE_EXT_KEY)
 		wpa_s->sme.ext_auth_key_mgmt = WPA_KEY_MGMT_FT_SAE_EXT_KEY;
+#ifdef CONFIG_PQC
+	else if (suite == RSN_AUTH_KEY_MGMT_SAE_PQC_512)
+		wpa_s->sme.ext_auth_key_mgmt = WPA_KEY_MGMT_SAE_PQC_512;
+	else if (suite == RSN_AUTH_KEY_MGMT_SAE_PQC_768)
+		wpa_s->sme.ext_auth_key_mgmt = WPA_KEY_MGMT_SAE_PQC_768;
+#endif /* CONFIG_PQC */
 	else
 		return false;
 
@@ -1674,6 +1704,7 @@ static int sme_sae_auth(struct wpa_supplicant *wpa_s, u16 auth_transaction,
 	    ((external && wpa_s->sme.ext_auth_wpa_ssid) ||
 	     (!external && wpa_s->current_bss && wpa_s->current_ssid))) {
 		int default_groups[] = { 19, 20, 21, 0 };
+		int pqc_groups[] = { wpa_s->sme.sae.group, 0 };
 		u16 group;
 		const u8 *token_pos;
 		size_t token_len;
@@ -1682,6 +1713,8 @@ static int sme_sae_auth(struct wpa_supplicant *wpa_s, u16 auth_transaction,
 		groups = wpa_s->conf->sae_groups;
 		if (!groups || groups[0] <= 0)
 			groups = default_groups;
+		if (wpa_key_mgmt_pqc(wpa_s->sme.sae.akmp))
+			groups = pqc_groups;
 
 		wpa_hexdump(MSG_DEBUG, "SME: SAE anti-clogging token request",
 			    data, len);
@@ -1828,9 +1861,12 @@ static int sme_sae_auth(struct wpa_supplicant *wpa_s, u16 auth_transaction,
 	}
 
 	if (auth_transaction == 1) {
+		int pqc_groups[] = { wpa_s->sme.sae.group, 0 };
 		u16 res;
 
 		groups = wpa_s->conf->sae_groups;
+		if (wpa_key_mgmt_pqc(wpa_s->sme.sae.akmp))
+			groups = pqc_groups;
 
 		wpa_dbg(wpa_s, MSG_DEBUG, "SME SAE commit");
 		if ((external && !wpa_s->sme.ext_auth_wpa_ssid) ||

@@ -65,6 +65,33 @@ hostap-pqc는 기존 hostapd/wpa_supplicant의 인증·키 교환 흐름에 양�
 openwrt-pqc에서 hostap-pqc 패키지를 clone 하여 사용하므로 해당 패키지를 따로 빌드, 설치할 필요가 없습니다.
 
 
+## 구현된 프로토콜
+
+두 프로파일은 SAE로 얻은 PMK와 ML-KEM(FIPS 203) 공유 비밀을 함께 사용해 PTK를 만듭니다.
+
+| `wpa_key_mgmt` | AKM | SAE 그룹 / 해시 | KEM | Pairwise / Group mgmt | EAPOL-Key MIC |
+|---|---|---|---|---|---|
+| `SAE-PQC-512` | 00-0F-AC:31 | 19 / SHA-256 | ML-KEM-512 | CCMP / BIP-CMAC-128 | AES-128-CMAC |
+| `SAE-PQC-768` | 00-0F-AC:32 | 20 / SHA-384 | ML-KEM-768 | GCMP-256 / BIP-GMAC-256 | HMAC-SHA-384 (24옥텟) |
+
+- AKM 번호와 PQC-KDE Data Type(0x20, 0x21)은 임시 값입니다.
+- AP는 메시지 1에 캡슐화 키를, STA는 메시지 2에 암호문을 PQC-KDE로 나누어 싣습니다.
+- PQC-KDE가 없거나 올바르지 않으면 메시지를 버립니다. ML-KEM 없이 PTK를 만드는 경로는 없습니다.
+- H2E, MFP, OCV는 자동으로 켜지며 끌 수 없습니다. FT AKM과 함께 사용할 수 없습니다.
+- STA는 연결 시도를 최근 2개까지 10초 동안 보관하고, 새 시도는 500 ms에 한 번만 시작합니다.
+  `wpa_pairwise_update_count`를 기본값 4보다 크게 하면 `WPA_PQC_ATTEMPT_TIMEOUT_SEC`도 늘려야 합니다.
+- 키 생성을 일으키는 (재)연결 요청의 빈도 제한은 아직 구현하지 않았습니다.
+
+공통 코드는 `src/common/wpa_pqc.c`에 있습니다.
+
+### 시험
+
+AP와 STA 상태 기계를 한 프로세스에서 연결해 정상 동작, 메시지 유실, 위조 메시지를 시험합니다.
+
+```bash
+make -C tests/pqc OQS=<liboqs 설치 경로> SANITIZE=1 run
+```
+
 ## 라이선스
 
 본 프로젝트는 원본 hostap과 동일하게 **BSD-3-Clause**로 배포됩니다.

@@ -120,6 +120,17 @@ static inline int wpa_key_mgmt_ft_psk(int akm)
 	return !!(akm & WPA_KEY_MGMT_FT_PSK);
 }
 
+/* WPA3-PQC: SAE + ML-KEM hybrid 4-way handshake */
+static inline int wpa_key_mgmt_pqc(int akm)
+{
+#ifdef CONFIG_PQC
+	return !!(akm & (WPA_KEY_MGMT_SAE_PQC_512 |
+			 WPA_KEY_MGMT_SAE_PQC_768));
+#else /* CONFIG_PQC */
+	return 0;
+#endif /* CONFIG_PQC */
+}
+
 static inline int wpa_key_mgmt_sae(int akm)
 {
 	return !!(akm & (WPA_KEY_MGMT_SAE |

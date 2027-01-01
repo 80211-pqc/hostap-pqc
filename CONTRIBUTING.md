@@ -15,6 +15,7 @@
 - [코드 스타일](#코드-스타일)
 - [Pull Request 체크리스트](#pull-request-체크리스트)
 - [리뷰 및 병합](#리뷰-및-병합)
+- [원본 변경 받아오기](#원본-변경-받아오기)
 - [라이선스 및 DCO](#라이선스-및-dco)
 
 ## 기여 범위
@@ -121,6 +122,23 @@ PR을 생성하기 전에 아래를 확인해 주세요.
 - 리뷰에서 수정 요청이 있을 수 있으며, 논의 후 반영합니다.
 
 > ℹ️ 현재 별도의 관리자 조직이 구성되기 전까지는 프로젝트 오너가 리뷰를 담당합니다.
+
+## 원본 변경 받아오기
+
+원본 저장소의 이력이 연결되어 있어 `git merge`로 새 변경을 받을 수 있습니다.
+
+```bash
+git remote add upstream https://w1.fi/hostap.git
+git fetch upstream
+git switch -c sync/upstream origin/main
+git merge <hostap 커밋>
+```
+
+`openwrt-pqc`의 hostapd 패키지가 이 저장소에 OpenWrt 패치를 적용하므로, 대상 OpenWrt 브랜치의
+`package/network/services/hostapd/Makefile`에 적힌 `PKG_SOURCE_VERSION` 커밋을 병합합니다.
+OpenWrt 25.12의 기준 커밋은 `ca266cc24d87`이며, 이후 보안 수정은 OpenWrt 패치로 적용됩니다.
+
+이 PR은 **Create a merge commit**으로 병합합니다. Squash나 Rebase로 병합하면 원본 이력과의 연결이 끊어집니다.
 
 ## 라이선스 및 DCO
 

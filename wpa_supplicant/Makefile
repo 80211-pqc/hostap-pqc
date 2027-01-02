@@ -325,8 +325,18 @@ CFLAGS += -DCONFIG_NAN_USD
 endif
 
 ifdef CONFIG_PQC
+ifndef CONFIG_SAE
+$(error CONFIG_PQC requires CONFIG_SAE)
+endif
+ifndef CONFIG_OCV
+$(error CONFIG_PQC requires CONFIG_OCV)
+endif
 CFLAGS += -DCONFIG_PQC
+OBJS += ../src/common/wpa_pqc.o
 LIBS += -loqs
+NEED_SHA384=y
+NEED_HMAC_SHA256_KDF=y
+NEED_HMAC_SHA384_KDF=y
 endif
 
 ifdef CONFIG_OWE

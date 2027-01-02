@@ -24,6 +24,7 @@
 #include "common/dpp.h"
 #include "common/ocv.h"
 #include "common/wpa_common.h"
+#include "common/wpa_pqc.h"
 #include "common/wpa_ctrl.h"
 #include "common/ptksa_cache.h"
 #include "common/nan_de.h"
@@ -1125,6 +1126,9 @@ void sae_accept_sta(struct hostapd_data *hapd, struct sta_info *sta)
 
 	sta->flags |= WLAN_STA_AUTH;
 	sta->auth_alg = WLAN_AUTH_SAE;
+#ifdef CONFIG_PQC
+	sta->sae_bound_akm = 0;
+#endif /* CONFIG_PQC */
 	mlme_authenticate_indication(hapd, sta);
 	wpa_auth_sm_event(sta->wpa_sm, WPA_AUTH);
 	sae_set_state(sta, SAE_ACCEPTED, "Accept Confirm");
@@ -1136,6 +1140,69 @@ void sae_accept_sta(struct hostapd_data *hapd, struct sta_info *sta)
 			       sta->sae->pmkid, sta->sae->akmp,
 			       ap_sta_is_mld(hapd, sta), sta->vlan_id);
 	sae_sme_send_external_auth_status(hapd, sta, WLAN_STATUS_SUCCESS);
+}
+
+
+/**
+ * sae_check_pqc_akm - Check SAE parameters against the AKM of an association
+ * @sta: Pointer to the STA entry; the AKM has been set in sta->wpa_sm
+ * Returns: WLAN_STATUS_SUCCESS or the status code for rejecting the association
+ *
+ * WPA3-PQC AKMs need a PMK from SAE that used H2E and the group of the profile.
+ * In addition, a PMK is used only with the AKM of the association that followed
+ * the SAE exchange, i.e., it cannot be moved from or to a WPA3-PQC AKM later.
+ */
+int sae_check_pqc_akm(struct sta_info *sta)
+{
+#ifdef CONFIG_PQC
+	int akm = wpa_auth_sta_key_mgmt(sta->wpa_sm);
+	const struct wpa_pqc_profile *p = wpa_pqc_get_profile(akm);
+	struct rsn_pmksa_cache_entry *sa;
+
+	if (!wpa_auth_uses_sae(sta->wpa_sm))
+		return WLAN_STATUS_SUCCESS;
+
+	if (sta->auth_alg == WLAN_AUTH_OPEN) {
+		sa = wpa_auth_sta_get_pmksa(sta->wpa_sm);
+		if (sa && sa->akmp != akm &&
+		    (p || wpa_key_mgmt_pqc(sa->akmp))) {
+			wpa_printf(MSG_INFO, "PQC: " MACSTR
+				   " tried to use a PMKSA with another AKM (0x%x != 0x%x)",
+				   MAC2STR(sta->addr), akm, sa->akmp);
+			return WLAN_STATUS_INVALID_PMKID;
+		}
+		if (p && !sa)
+			return WLAN_STATUS_INVALID_PMKID;
+		return WLAN_STATUS_SUCCESS;
+	}
+
+	if (sta->auth_alg != WLAN_AUTH_SAE)
+		return p ? WLAN_STATUS_NOT_SUPPORTED_AUTH_ALG :
+			WLAN_STATUS_SUCCESS;
+
+	if (sta->sae_bound_akm && sta->sae_bound_akm != akm &&
+	    (p || wpa_key_mgmt_pqc(sta->sae_bound_akm))) {
+		wpa_printf(MSG_INFO, "PQC: " MACSTR
+			   " tried to change AKM (0x%x -> 0x%x) without SAE",
+			   MAC2STR(sta->addr), sta->sae_bound_akm, akm);
+		return WLAN_STATUS_AKMP_NOT_VALID;
+	}
+
+	if (p) {
+		if (!sta->sae || sta->sae->state != SAE_ACCEPTED ||
+		    !sta->sae->h2e || sta->sae->group != p->sae_group ||
+		    sta->sae->pmk_len != WPA_PQC_PMK_LEN) {
+			wpa_printf(MSG_INFO, "PQC: " MACSTR
+				   " did not use SAE H2E with group %d",
+				   MAC2STR(sta->addr), p->sae_group);
+			return WLAN_STATUS_AKMP_NOT_VALID;
+		}
+		wpa_auth_pqc_bind_sae(sta->wpa_sm, sta->sae->pmkid);
+	}
+	sta->sae_bound_akm = akm;
+#endif /* CONFIG_PQC */
+
+	return WLAN_STATUS_SUCCESS;
 }
 
 
@@ -4568,6 +4635,10 @@ static int __check_assoc_ies(struct hostapd_data *hapd, struct sta_info *sta,
 				   MAC2STR(sta->addr));
 			return WLAN_STATUS_UNSPECIFIED_FAILURE;
 		}
+
+		resp = sae_check_pqc_akm(sta);
+		if (resp != WLAN_STATUS_SUCCESS)
+			return resp;
 #endif /* CONFIG_SAE */
 
 #ifdef CONFIG_OWE

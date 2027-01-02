@@ -9,3 +9,4 @@ build/
 # clangd commands and cache
 compile_commands.json
 .cache
+tests/pqc/test-pqc-handshake

@@ -425,3 +425,7 @@ CONFIG_DPP2=y
 
 # Wi-Fi Aware unsynchronized service discovery (NAN USD)
 #CONFIG_NAN_USD=y
+
+# WPA3-PQC: SAE with ML-KEM in the 4-way handshake (SAE-PQC-512, SAE-PQC-768)
+# Experimental; requires liboqs, CONFIG_SAE=y, and CONFIG_OCV=y.
+#CONFIG_PQC=y

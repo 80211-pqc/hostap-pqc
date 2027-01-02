@@ -319,10 +319,19 @@ NEED_SHA384=y
 NEED_SHA512=y
 endif
 
-#w1.fi의 makefile을 수정해 openwrt에서 PQC 빌드 옵션을 사용할 수 있게함. 추후 patch로 수정
 ifdef CONFIG_PQC
+ifndef CONFIG_SAE
+$(error CONFIG_PQC requires CONFIG_SAE)
+endif
+ifndef CONFIG_OCV
+$(error CONFIG_PQC requires CONFIG_OCV)
+endif
 CFLAGS += -DCONFIG_PQC
+OBJS += ../src/common/wpa_pqc.o
 LIBS += -loqs
+NEED_SHA384=y
+NEED_HMAC_SHA256_KDF=y
+NEED_HMAC_SHA384_KDF=y
 endif
 
 ifdef CONFIG_AIRTIME_POLICY

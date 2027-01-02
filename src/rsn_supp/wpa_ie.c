@@ -205,7 +205,6 @@ static int wpa_gen_wpa_ie_rsn(u8 *rsn_ie, size_t rsn_ie_len,
 		RSN_SELECTOR_PUT(pos, RSN_AUTH_KEY_MGMT_FT_SAE);
 	} else if (key_mgmt == WPA_KEY_MGMT_FT_SAE_EXT_KEY) {
 		RSN_SELECTOR_PUT(pos, RSN_AUTH_KEY_MGMT_FT_SAE_EXT_KEY);
-/* [Standard Extension Draft] STA selects PQC AKM */
 #ifdef CONFIG_PQC
 	} else if (key_mgmt == WPA_KEY_MGMT_SAE_PQC_512) {
 		RSN_SELECTOR_PUT(pos, RSN_AUTH_KEY_MGMT_SAE_PQC_512);

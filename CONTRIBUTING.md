@@ -125,8 +125,6 @@ PR을 생성하기 전에 아래를 확인해 주세요.
 
 ## 원본 변경 받아오기
 
-원본 저장소의 이력이 연결되어 있어 `git merge`로 새 변경을 받을 수 있습니다.
-
 ```bash
 git remote add upstream https://w1.fi/hostap.git
 git fetch upstream

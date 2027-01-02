@@ -136,7 +136,6 @@ git merge <hostap 커밋>
 
 `openwrt-pqc`의 hostapd 패키지가 이 저장소에 OpenWrt 패치를 적용하므로, 대상 OpenWrt 브랜치의
 `package/network/services/hostapd/Makefile`에 적힌 `PKG_SOURCE_VERSION` 커밋을 병합합니다.
-OpenWrt 25.12의 기준 커밋은 `ca266cc24d87`이며, 이후 보안 수정은 OpenWrt 패치로 적용됩니다.
 
 이 PR은 **Create a merge commit**으로 병합합니다. Squash나 Rebase로 병합하면 원본 이력과의 연결이 끊어집니다.
 

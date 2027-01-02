@@ -1,0 +1,5 @@
+# t <ap> <sta> <expected key_mgmt, or none> [extra test]...
+# The names are those of the files cfg/ap-*.conf and cfg/sta-*.conf.
+
+t sae sae SAE
+t psk psk WPA2-PSK

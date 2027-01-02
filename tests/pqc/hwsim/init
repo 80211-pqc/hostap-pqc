@@ -1,0 +1,127 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+# Guest init: an AP and a STA on two mac80211_hwsim radios. See run.sh.
+
+/bin/busybox mkdir -p /bb
+/bin/busybox --install -s /bb
+export PATH=/bin:/bb
+# The shell prefers the ip of busybox, which has no network namespaces.
+ip() { /bin/ip "$@"; }
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs dev /dev 2>/dev/null
+mount -t tmpfs tmpfs /run
+mkdir -p /run/netns /tmp
+while read -r module; do
+	case $module in
+	mac80211_hwsim) insmod "/modules/$module.ko" radios=2 ;;
+	*) insmod "/modules/$module.ko" ;;
+	esac
+done < /modules/list
+ip link set lo up
+ip netns add sta
+iw phy phy1 set netns name sta || { echo "No virtual radios"; poweroff -f; }
+
+sta() { ip netns exec sta "$@"; }
+sta_cli() { sta wpa_cli -p /run/wpas -i wlan1 "$@"; }
+ap_cli() { hostapd_cli -p /run/hostapd -i wlan0 "$@"; }
+count() { grep -c "$1" "$2"; }
+ping_ap() { sta ping -q -c 2 -i 0.3 -W 2 10.0.0.1 | grep -q ' 0% packet loss'; }
+
+KEY='encapsulation key into msg 1/4'
+
+wait_state() { # <state> <half-seconds>
+	n=0
+	while [ $n -lt "$2" ]; do
+		sta_cli status 2>/dev/null | grep -q "^wpa_state=$1" && return 0
+		sleep 0.5
+		n=$((n + 1))
+	done
+	return 1
+}
+
+result() { # <PASS|FAIL> <text>
+	echo "RESULT $1 $2"
+	[ "$1" = PASS ] && return
+	for log in ap sta; do
+		echo "--- $log"
+		grep -iE 'pqc|fail|error|reject|select|deauth|invalid|RSN:' \
+			/tmp/$log.log | cut -c1-160 | tail -40
+	done
+}
+
+# Reconnect with the cached PMK. ML-KEM must run again.
+reconnect() {
+	before=$(count "$KEY" /tmp/ap.log)
+	sta_cli disconnect >/dev/null
+	wait_state DISCONNECTED 10
+	sta_cli reconnect >/dev/null
+	wait_state COMPLETED 40
+	cached=$(count 'try to use PMKSA caching instead' /tmp/sta.log)
+	after=$(count "$KEY" /tmp/ap.log)
+	r=FAIL
+	[ "$cached" -ge 1 ] && [ "$after" -gt "$before" ] && ping_ap && r=PASS
+	result $r "reconnect ap=$1 pmksa_cached=$cached ml_kem=$before->$after"
+}
+
+# Refresh the PTK. ML-KEM must run again.
+rekey() {
+	before=$(count "$KEY" /tmp/ap.log)
+	keys=$(count 'Installing TK' /tmp/sta.log)
+	ap_cli raw REKEY_PTK 02:00:00:00:01:00 >/dev/null
+	n=0
+	while [ "$(count 'Installing TK' /tmp/sta.log)" -le "$keys" ] &&
+		[ $n -lt 20 ]; do
+		sleep 0.5
+		n=$((n + 1))
+	done
+	after=$(count "$KEY" /tmp/ap.log)
+	r=FAIL
+	[ $n -lt 20 ] && [ "$after" -gt "$before" ] && ping_ap && r=PASS
+	result $r "rekey ap=$1 ml_kem=$before->$after"
+}
+
+# t <ap> <sta> <expected key_mgmt, or none> [extra test]...
+t() {
+	ap=$1 sta=$2 expected=$3
+	shift 3
+	hostapd -ddt "/cfg/ap-$ap.conf" > /tmp/ap.log 2>&1 &
+	ap_pid=$!
+	n=0
+	while ! ap_cli ping >/dev/null 2>&1 && [ $n -lt 20 ]; do
+		sleep 0.5
+		n=$((n + 1))
+	done
+	ip addr add 10.0.0.1/24 dev wlan0 2>/dev/null
+	# Not through sta(), so that $! is wpa_supplicant and not a subshell.
+	/bin/ip netns exec sta wpa_supplicant -ddt -Dnl80211 -iwlan1 \
+		-c "/cfg/sta-$sta.conf" > /tmp/sta.log 2>&1 &
+	sta_pid=$!
+	got=none
+	ping=-
+	r=FAIL
+	wait=60
+	[ "$expected" = none ] && wait=16
+	if wait_state COMPLETED $wait; then
+		got=$(sta_cli status | grep ^key_mgmt= | cut -d= -f2)
+		sta ip addr add 10.0.0.2/24 dev wlan1
+		ping=fail
+		ping_ap && ping=ok
+	fi
+	# A refused connection counts only if both programs were running.
+	if [ "$expected" = none ]; then
+		sta_cli ping >/dev/null && ap_cli ping >/dev/null &&
+			sta_cli scan_results | grep -q pqc-test || ping=no-scan
+	fi
+	[ "$got" = "$expected" ] && [ $ping != fail ] && [ $ping != no-scan ] &&
+		r=PASS
+	result $r "ap=$ap sta=$sta key_mgmt=$got expected=$expected ping=$ping"
+	for extra in "$@"; do $extra "$ap"; done
+	kill $sta_pid $ap_pid
+	wait $sta_pid $ap_pid 2>/dev/null
+	sta ip addr flush dev wlan1
+}
+
+. /cfg/tests
+echo ALLDONE
+poweroff -f

@@ -1,0 +1,19 @@
+# t <ap> <sta> <expected key_mgmt, or none> [extra test]...
+# The names are those of the files cfg/ap-*.conf and cfg/sta-*.conf.
+# These run only for builds with WPA3-PQC. See run.sh.
+
+t 512 512 SAE-PQC-512 reconnect rekey
+t 768 768 SAE-PQC-768 reconnect rekey
+
+# With several AKMs in common, the strongest is used.
+t both all SAE-PQC-768
+t mixed mixed SAE-PQC-512
+
+# Devices without WPA3-PQC can still use a mixed network.
+t mixed sae SAE
+t sae all SAE
+
+# There is no fallback when no AKM is shared.
+t 512 sae none
+t sae 512 none
+t 512 768 none

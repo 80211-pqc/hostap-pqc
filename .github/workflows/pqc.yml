@@ -1,0 +1,102 @@
+name: Tests
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+  push:
+    branches: ['main']
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+
+  sign-off:
+    name: Signed-off-by
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - name: Check every commit of the pull request
+        # HEAD is the merge of the pull request into the base branch.
+        run: |
+          missing=$(git log --no-merges --format='%h %s%x09%(trailers:key=Signed-off-by,valueonly,separator=%x2C)' HEAD^1..HEAD^2 |
+            awk -F '\t' '$2 == "" { print $1 }')
+          if [ -n "$missing" ]; then
+            echo "Commits without Signed-off-by (use git commit -s):"
+            echo "$missing"
+            exit 1
+          fi
+
+  build:
+    name: build (${{ matrix.cc }}, ${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, cc: gcc }
+          - { runner: ubuntu-24.04, cc: clang }
+          - { runner: ubuntu-24.04-arm, cc: gcc }
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q cmake ninja-build pkg-config clang \
+            libclang-rt-18-dev libssl-dev libnl-3-dev libnl-genl-3-dev \
+            libnl-route-3-dev python3-cryptography
+      - name: Build liboqs-80211
+        run: tests/pqc/build-liboqs.sh build/oqs
+      - name: Build without WPA3-PQC
+        run: tests/pqc/build-hostap.sh build/no-pqc
+      - name: Build with WPA3-PQC
+        run: tests/pqc/build-hostap.sh build/pqc build/oqs
+      # These two come with the ML-KEM implementation and start with the
+      # change that adds it.
+      - name: Test the handshake
+        if: hashFiles('tests/pqc/test-pqc-handshake.c') != ''
+        run: make -C tests/pqc CC="$CC" OQS="$PWD/build/oqs" SANITIZE=1 run
+      - name: Check the known answers of the key schedule
+        if: hashFiles('tests/pqc/gen-vectors.py') != ''
+        run: |
+          set -o pipefail
+          /usr/bin/python3 tests/pqc/gen-vectors.py | diff tests/pqc/vectors.h -
+
+  virtual-radio:
+    name: virtual radio
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q cmake ninja-build pkg-config libssl-dev \
+            libnl-3-dev libnl-genl-3-dev libnl-route-3-dev \
+            qemu-system-x86 busybox-static cpio iw iproute2 iputils-ping kmod zstd
+      - name: Allow KVM
+        run: sudo chmod 666 /dev/kvm || echo "No KVM, emulating the CPU"
+      - name: Build
+        run: |
+          tests/pqc/build-liboqs.sh build/oqs
+          tests/pqc/build-hostap.sh build/no-pqc
+          tests/pqc/build-hostap.sh build/pqc build/oqs
+      - name: Connect without WPA3-PQC
+        run: tests/pqc/hwsim/run.sh build/no-pqc
+      - name: Connect with WPA3-PQC
+        run: tests/pqc/hwsim/run.sh build/pqc
